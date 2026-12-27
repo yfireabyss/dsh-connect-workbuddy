@@ -361,8 +361,53 @@ export const MODEL_BUSY_COOLDOWN_MS = 2 * 60_000
 export function exclusionOf(
   probe: WorkBuddyPoolProbe | undefined,
   nowMs: number,
+  modelId?: string,
 ): WorkBuddyPoolExclusion | undefined {
   if (probe === undefined) return undefined
+  // MODEL-SCOPED EXCLUSIONS (the 6004 fix).
+  //
+  // The upstream's volume limit is an ACCOUNT × MODEL condition, not an
+  // account condition. Measured on one credential at one moment on
+  // 2026-12-27 (11 accounts × 3 models, byte-identical requests differing
+  // only in `model`):
+  //
+  //   account 0864d428: hy4flash-free → 429/6004 (resets 20:10:55)
+  //                     deepseek-v4.1-flash → 429/6004 (resets 22:18:06)
+  //                     glm-5.3-flash → 200
+  //   account bf4ee2ec: hy4flash-free → 429/6004
+  //                     deepseek-v4.1-flash → 200
+  //                     glm-5.3-flash → 200
+  //   the other 9 accounts: 200 on all three models
+  //
+  // TWO DIFFERENT RESET INSTANTS on one account is the proof: the quota and
+  // its clock are counted per model. The upstream says so itself in the body
+  // it returns — 「您也可以切换其他模型继续使用」 / "you can switch to the
+  // other models to continue using it" — so a 6004 says "NOT THIS MODEL ON
+  // THIS ACCOUNT", never "this account is done".
+  //
+  // BEFORE THIS CHECK the pool stored ONE probe per account, so a limit on
+  // model A excluded the account from EVERY model. With all 11 members
+  // limited on the model in use, the pool emptied and the reply said
+  // 「池中已无可用账号（11 个账号被限流）」 — while every one of those
+  // accounts answered 200 on `glm-5.3-flash`. The remedy was one word in the
+  // model picker, and the plugin had hidden it.
+  //
+  // The scope rule is therefore: a MODEL-SCOPED outcome only excludes the
+  // account FOR THE MODEL IT WAS MEASURED ON. An account-level outcome
+  // (rejected credential, restricted account, exhausted balance) still
+  // excludes it everywhere — that one really is about the account.
+  //
+  // `probe.modelId` ABSENT means the measurement's scope is unknown, and an
+  // unknown scope must not become a licence to exclude: the record does not
+  // say which model it belongs to, and the safe direction here is the one
+  // that keeps the pool ALIVE. An unknown-scope rate limit is therefore
+  // treated as applying to the model in use (it still excludes), because
+  // excluding an account that is actually fine costs one wasted round trip,
+  // while excluding nothing costs the whole pool.
+  if (modelId !== undefined && probe.modelId !== undefined && probe.modelId !== modelId
+    && isModelScopedOutcome(probe.outcome)) {
+    return undefined
+  }
   switch (probe.outcome) {
     case 'ok':
       return undefined
@@ -452,6 +497,51 @@ function retryDue(
 ): boolean {
   const until = probe.retryAtMs ?? probe.atMs + fallbackMs
   return nowMs >= until
+}
+
+/**
+ * Whether an outcome describes a condition of ONE MODEL rather than of the
+ * whole account.
+ *
+ * `rate-limited` (6004) and `model-busy` (14003) are the two the upstream
+ * states per model: 6004 counts a per-model volume quota, 14003 says the
+ * MODEL is loaded. Everything else in the vocabulary is about the account, the
+ * request or the network — `credential-rejected` and `account-restricted` are
+ * the credential, `out-of-credit` is the balance, `policy-rejected` and
+ * `channel-rejected` are the request, `unavailable`/`failed` are transport.
+ *
+ * EXPORTED because the store needs the same split when it decides which
+ * bucket a measurement belongs to, and a second copy of this list would be
+ * the exact drift this project keeps paying for.
+ */
+export function isModelScopedOutcome(outcome: WorkBuddyProbeOutcome): boolean {
+  return outcome === 'rate-limited' || outcome === 'model-busy'
+}
+
+/**
+ * Whether an outcome excludes the ACCOUNT for EVERY model.
+ *
+ * The complement of {@link isModelScopedOutcome} among the outcomes that
+ * exclude at all: a rejected credential, a restricted account, an exhausted
+ * balance, a transport failure — each of them is a fact about the account or
+ * the network, not about one model.
+ *
+ * `ok` and the request-scoped refusals (`policy-rejected`,
+ * `channel-rejected`, `model-not-found`) exclude NOTHING, so they are not
+ * here: they have no account-level verdict to preserve.
+ */
+export function isAccountScopedExclusion(outcome: WorkBuddyProbeOutcome): boolean {
+  switch (outcome) {
+    case 'credential-rejected':
+    case 'account-restricted':
+    case 'out-of-credit':
+    case 'unavailable':
+    case 'failed':
+    case 'not-found':
+      return true
+    default:
+      return false
+  }
 }
 
 /**
@@ -599,6 +689,7 @@ export function rankPool(
   orderAccountIds?: readonly string[],
   incumbentAccountId?: string,
   creditFloor = 0,
+  modelId?: string,
 ): WorkBuddyPoolRanked[] {
   // The user's manual order, as a position lookup so missing ids (and accounts
   // never listed) map consistently to "sorted last". Position 0 is "first".
@@ -617,7 +708,7 @@ export function rankPool(
     // The safety line is an ADDITIONAL, in-memory exclusion: it never writes a
     // probe or vault state, so a daily reset (balance rises above the floor)
     // clears it on the next snapshot with no local bookkeeping (#376).
-    const excludedBy = exclusionOf(member.probe, nowMs) ?? creditFloorExclusion(member, creditFloor)
+    const excludedBy = exclusionOf(member.probe, nowMs, modelId) ?? creditFloorExclusion(member, creditFloor)
     let atRiskAmount = member.credits?.expiringSoon ?? 0
     let firstDeadline = atRiskAmount > 0
       ? member.credits?.nearestExpiryMs ?? Number.POSITIVE_INFINITY
@@ -799,8 +890,9 @@ export function pickAccount(
   orderAccountIds?: readonly string[],
   incumbentAccountId?: string,
   creditFloor = 0,
+  modelId?: string,
 ): WorkBuddyPoolAccount | undefined {
-  return rankPool(members, nowMs, orderAccountIds, incumbentAccountId, creditFloor)
+  return rankPool(members, nowMs, orderAccountIds, incumbentAccountId, creditFloor, modelId)
     .find(row => row.excludedBy === undefined)?.account
 }
 

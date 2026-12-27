@@ -664,8 +664,15 @@ export interface WorkBuddyPoolDeps {
     /** Auto-light "active today" via ACP (issue #286, opt-in, both regions). */
     growthActivity?: boolean
   }
-  /** One region's CHECKED accounts, plus their credits and last measurements. */
-  members(region: WorkBuddyRegion): Promise<readonly WorkBuddyPoolMember[]>
+  /**
+   * One region's CHECKED accounts, plus their credits and last measurements.
+   *
+   * The model id narrows the MEASUREMENTS to that model: the upstream's
+   * volume limit is per account AND per model, so the card must show the
+   * account's state for the model in use — not the state of a limit measured
+   * on some other model.
+   */
+  members(region: WorkBuddyRegion, modelId?: string): Promise<readonly WorkBuddyPoolMember[]>
   /**
    * One region's CHECKED accounts from LOCAL state only — the first-paint
    * source (issue #77).
@@ -682,7 +689,7 @@ export interface WorkBuddyPoolDeps {
    * the card then paints its account list from the full document, exactly as
    * before this contract existed.
    */
-  localMembers?(region: WorkBuddyRegion): Promise<readonly WorkBuddyPoolMember[]>
+  localMembers?(region: WorkBuddyRegion, modelId?: string): Promise<readonly WorkBuddyPoolMember[]>
   /**
    * The checked accounts that actually RESOLVE to a local sign-in.
    *
@@ -1845,7 +1852,25 @@ async function workBuddyWebPool(
   // so the account table never waits on one billing request per account. No
   // local source means no pool block in a first-paint document — the card then
   // waits for the full document, which is exactly the pre-#77 behaviour.
-  const members = fast ? await pool.localMembers?.(region) : await pool.members(region)
+  // The model the table is ABOUT, resolved BEFORE the members are read, so
+  // the members carry the measurements that apply to it. The upstream's volume
+  // limit is per account AND per model (measured 2026-12-27: one credential
+  // answered 429/6004 on `hy4flash-free` and 200 on `glm-5.3-flash` at the
+  // same second), so reading the measurements before knowing the model would
+  // show the account as excluded for a model the card is not even about.
+  const catalogForTarget = pool.catalog?.(region) ?? []
+  const targetModel = resolveProbeModel(catalogForTarget, preferences.targetModelId, pool.observedModel?.(region))
+  // The model is passed ONLY when there is one: a Host whose probe target is
+  // unknown must be called exactly as before, and a call that carries an
+  // explicit `undefined` is a different call to every spy and every Host that
+  // counts its arguments.
+  const members = fast
+    ? targetModel.modelId === undefined
+      ? await pool.localMembers?.(region)
+      : await pool.localMembers?.(region, targetModel.modelId)
+    : targetModel.modelId === undefined
+      ? await pool.members(region)
+      : await pool.members(region, targetModel.modelId)
   if (members === undefined) return undefined
   const nowMs = Date.now()
   // Read WHO IS SERVING before ranking, and hand it to the ranking (issue #347).
@@ -1853,12 +1878,21 @@ async function workBuddyWebPool(
   // show an order the next request will not follow — and "被限流 / 当前使用" on
   // this screen are exactly the claims that would then read as wrong.
   const currentAccountId = await pool.currentAccountId?.(region)
-  const ranked = rankPool(members, nowMs, preferences.orderAccountIds, currentAccountId, preferences.creditFloor ?? 0)
-  const catalog = pool.catalog?.(region) ?? []
+  const ranked = rankPool(
+    members,
+    nowMs,
+    preferences.orderAccountIds,
+    currentAccountId,
+    preferences.creditFloor ?? 0,
+    targetModel.modelId,
+  )
+  const catalog = catalogForTarget
   // Automatic mode must follow the model actually in use, not the largest free
   // one — the same resolution the per-row and batch test paths perform, so the
   // "current model" line cannot disagree with what a test would spend credits on.
-  const target = resolveProbeModel(catalog, preferences.targetModelId, pool.observedModel?.(region))
+  // Already resolved above (as `targetModel`), before the members were read:
+  // the measurements and the ranking must both be about the SAME model.
+  const target = targetModel
   const byId = new Map(members.map(member => [member.account.id, member]))
   const rankedIds = new Set(ranked.map(row => row.account.id))
 

@@ -536,7 +536,12 @@ export function withTestRow(
     ...(row.result.retryAtMs === undefined ? {} : { retryAtMs: row.result.retryAtMs }),
     ...(row.result.message === undefined ? {} : { message: row.result.message }),
   }
-  const excludedBy = exclusionOf(probe, nowMs)
+  // The model this row was measured on. A rate limit measured on THAT model
+  // excludes the account for it and for nothing else — the upstream's volume
+  // limit is per account AND per model (measured 2026-12-27: one credential
+  // answered 429/6004 on `hy4flash-free` while answering 200 on
+  // `glm-5.3-flash` at the same second).
+  const excludedBy = exclusionOf(probe, nowMs, row.result.modelId)
   const folded: WorkBuddyWebPoolAccount = {
     ...account,
     probe,

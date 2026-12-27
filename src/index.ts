@@ -156,7 +156,7 @@ import {
   rankPool,
   TRANSPORT_COOLDOWN_MS,
 } from './account-pool.ts'
-import { readPoolCredits, readPoolProbes, readPoolRotation, writePoolCredits, writePoolProbes, writePoolRotation, reconcilePoolCredits } from './account-pool-store.ts'
+import { readPoolCredits, readPoolProbes, readPoolProbesForModel, readPoolRotation, writePoolCredits, writePoolProbes, writePoolRotation, reconcilePoolCredits } from './account-pool-store.ts'
 import {
   autoCheckinRegions,
   emptyAutoCheckinState,
@@ -2249,11 +2249,11 @@ export function apply(ctx: Context, config: Config): void {
       // renders "could not produce a useful summary", so this is the only route
       // the observation takes to a surface the user can see.
       reportRefusal: report => { recordRefusal(report) },
-      prepareAccount: async signal => {
-        await refreshDepletedPoolCredits(region, signal)
-        if (!signal?.aborted) await applyPoolSelection(region, signal)
+      prepareAccount: async (signal, modelId) => {
+        await refreshDepletedPoolCredits(region, signal, modelId)
+        if (!signal?.aborted) await applyPoolSelection(region, signal, modelId)
       },
-      failoverAccount: triedAccountIds => failoverAccountFor(region, triedAccountIds),
+      failoverAccount: (triedAccountIds, modelId) => failoverAccountFor(region, triedAccountIds, modelId),
       // Asked only after a request has ALREADY failed and the pool found nowhere
       // to go, so the reply can say why instead of only that it tried. It runs at
       // most once per failed request — never on a request that succeeded.
@@ -2261,7 +2261,7 @@ export function apply(ctx: Context, config: Config): void {
       // Deliberately takes no argument from the shim: the explanation describes
       // the POOL's state, which the host can read directly, and threading the
       // tried ids through would duplicate a fact the host already holds.
-      failoverShortfall: () => explainPoolShortfall(region),
+      failoverShortfall: modelId => explainPoolShortfall(region, modelId),
       // Record what a live request learned, so the NEXT one starts from an
       // account that works instead of re-discovering this failure.
       onAccountFailure: (accountId, failure) => {
@@ -3737,8 +3737,15 @@ export function apply(ctx: Context, config: Config): void {
       const probes = await readPoolProbes(region)
       const nowMs = Date.now()
       const out: Record<string, WorkBuddyWebPoolExclusion> = {}
+      // The model the panel is ABOUT, so a rate limit measured on another
+      // model does not paint this row red. The upstream's volume limit is
+      // per account AND per model (measured 2026-12-27: one credential
+      // answered 429/6004 on `hy4flash-free` and 200 on `glm-5.3-flash` at
+      // the same second), so the panel must not show an account as excluded
+      // for the model the user is looking at.
+      const modelId = regionTargetModel(region)
       for (const [accountId, probe] of Object.entries(probes)) {
-        const excludedBy = exclusionOf(probe, nowMs)
+        const excludedBy = exclusionOf(probe, nowMs, modelId)
         if (excludedBy !== undefined) out[accountId] = excludedBy
       }
       return out
@@ -4069,7 +4076,7 @@ export function apply(ctx: Context, config: Config): void {
      */
     pool: {
       preferences: region => poolPreferencesOf(current(), region),
-      members: region => poolMembersOf(region),
+      members: (region, modelId) => poolMembersOf(region, modelId),
       /**
        * The first-paint member list (issue #77): local state only.
        *
@@ -4082,7 +4089,7 @@ export function apply(ctx: Context, config: Config): void {
        * A member whose credit snapshot has expired simply carries no `credits`,
        * which the card renders as "—" rather than as zero.
        */
-      localMembers: region => localPoolMembers(region),
+      localMembers: (region, modelId) => localPoolMembers(region, modelId),
       /**
        * The checked accounts that resolve to a local sign-in.
        *
@@ -4287,7 +4294,7 @@ export function apply(ctx: Context, config: Config): void {
         // account as "in use" would contradict the table right below it, which
         // says the same account is rate-limited. Answer "nobody" instead: the
         // card already has a state for that, and it is the truth.
-        if (await servingAccountIsExcluded(region).catch(() => false)) return undefined
+        if (await servingAccountIsExcluded(region, regionTargetModel(region)).catch(() => false)) return undefined
         return workbuddyAccountId(credential)
       },
       /**
@@ -4670,6 +4677,7 @@ export function apply(ctx: Context, config: Config): void {
   const failoverAccountFor = async (
     region: WorkBuddyRegion,
     triedAccountIds: readonly string[],
+    modelId?: string,
   ): Promise<WorkBuddyCredential | undefined> => {
     if (!poolPreferencesOf(current(), region).enabled) return undefined
     await ensurePoolCredits(region)
@@ -4682,7 +4690,7 @@ export function apply(ctx: Context, config: Config): void {
     // `tried` and skipped below. Passing it would protect an account this
     // request has just abandoned.
     const prefs = poolPreferencesOf(current(), region)
-    for (const row of rankPool(await localPoolMembers(region), Date.now(), prefs.orderAccountIds, undefined, prefs.creditFloor)) {
+    for (const row of rankPool(await localPoolMembers(region), Date.now(), prefs.orderAccountIds, undefined, prefs.creditFloor, modelId)) {
       // `excludedBy` carries the reason a measurement rules an account out.
       // Skipping on it is what makes "try until none is usable" mean usable
       // rather than merely "not yet tried": re-hitting an account the upstream
@@ -4712,7 +4720,7 @@ export function apply(ctx: Context, config: Config): void {
    * without one. That is a real state, not a failure: the plugin supports
    * running with no pool at all.
    */
-  const explainPoolShortfall = async (region: WorkBuddyRegion): Promise<string | undefined> => {
+  const explainPoolShortfall = async (region: WorkBuddyRegion, modelId?: string): Promise<string | undefined> => {
     if (!poolPreferencesOf(current(), region).enabled) return undefined
     const members = await localPoolMembers(region)
     if (members.length === 0) return undefined
@@ -4724,7 +4732,7 @@ export function apply(ctx: Context, config: Config): void {
     const excluded = members
       .map(member => ({
         id: member.account.id,
-        excludedBy: exclusionOf(member.probe, nowMs) ?? creditFloorExclusion(member, creditFloor),
+        excludedBy: exclusionOf(member.probe, nowMs, modelId) ?? creditFloorExclusion(member, creditFloor),
       }))
       .filter((entry): entry is { id: string, excludedBy: WorkBuddyPoolExclusion } => entry.excludedBy !== undefined)
     if (excluded.length === 0) {
@@ -4738,7 +4746,27 @@ export function apply(ctx: Context, config: Config): void {
     const counts = new Map<WorkBuddyPoolExclusion, number>()
     for (const entry of excluded) counts.set(entry.excludedBy, (counts.get(entry.excludedBy) ?? 0) + 1)
     const parts = [...counts.entries()].map(([reason, count]) => `${String(count)} 个${poolExclusionClause(reason)}`)
-    return `池中已无可用账号（${parts.join('、')}）`
+    // The COUNT OF WHAT IS STILL AVAILABLE, under the model this request
+    // actually uses.
+    //
+    // 「池中已无可用账号」 on its own reads as "your accounts are spent" — and
+    // that reading sent the reporter of the 2026-12-27 incident looking for an
+    // account problem when the truth was a MODEL problem: every one of the 11
+    // accounts was answering 200 on `glm-5.3-flash` at the moment they were
+    // all excluded for `hy4flash-free`. So the sentence says which model the
+    // shortage is about, and how many accounts remain usable under the OTHER
+    // models — the remedy is one click in the model picker, and the plugin
+    // should say so instead of implying the pool is empty.
+    const availableElsewhere = members.filter(member =>
+      exclusionOf(member.probe, nowMs, undefined) === undefined
+      && creditFloorExclusion(member, creditFloor) === undefined).length
+    const modelNote = modelId === undefined
+      ? ''
+      : `（当前模型 ${modelId}）`
+    const remedy = availableElsewhere > 0
+      ? `，但另有 ${String(availableElsewhere)} 个账号在其它模型上可用，可切换模型继续`
+      : ''
+    return `池中已无可用账号${modelNote}（${parts.join('、')}）${remedy}`
   }
 
   /**
@@ -4790,9 +4818,14 @@ export function apply(ctx: Context, config: Config): void {
    * paths. Before a request, `refreshDepletedPoolCredits` separately checks only
    * recorded credit failures, at most once per minute, even with no card open.
    */
-  async function localPoolMembers(region: WorkBuddyRegion): Promise<WorkBuddyPoolMember[]> {
+  async function localPoolMembers(region: WorkBuddyRegion, modelId?: string): Promise<WorkBuddyPoolMember[]> {
     const accounts = await poolMemberAccounts(region)
-    const probes = await readPoolProbes(region)
+    // The MODEL-SCOPED view when the request names a model: the upstream's
+    // volume limit is per account AND per model, so a limit measured on one
+    // model must not exclude the account from the others.
+    const probes = modelId === undefined
+      ? await readPoolProbes(region)
+      : await readPoolProbesForModel(region, modelId)
     const now = Date.now()
     const credits = creditsSnapshot[region]
     const times = creditsSnapshotAt[region]
@@ -4847,7 +4880,7 @@ export function apply(ctx: Context, config: Config): void {
    */
   const depletedRefreshAt: Partial<Record<WorkBuddyRegion, number>> = {}
   const depletedRefreshInFlight: Partial<Record<WorkBuddyRegion, Promise<void>>> = {}
-  async function refreshDepletedPoolCredits(region: WorkBuddyRegion, signal?: AbortSignal): Promise<void> {
+  async function refreshDepletedPoolCredits(region: WorkBuddyRegion, signal?: AbortSignal, modelId?: string): Promise<void> {
     if (!poolPreferencesOf(current(), region).enabled || signal?.aborted) return
     const members = await localPoolMembers(region)
     if (signal?.aborted) return
@@ -4872,7 +4905,7 @@ export function apply(ctx: Context, config: Config): void {
       }).finally(() => { delete depletedRefreshInFlight[region] })
       depletedRefreshInFlight[region] = task
     }
-    if (task === undefined || members.some(member => exclusionOf(member.probe, Date.now()) === undefined)) return
+    if (task === undefined || members.some(member => exclusionOf(member.probe, Date.now(), modelId) === undefined)) return
     if (signal === undefined) return task
     // Only the wait belongs to this request; the shared read can still help
     // another request after this client disconnects. Always remove the listener.
@@ -5115,7 +5148,7 @@ export function apply(ctx: Context, config: Config): void {
    * request still goes out (to the user's account when the pool is off, which is
    * the safe default).
    */
-  const applyPoolSelection = async (region: WorkBuddyRegion, signal?: AbortSignal): Promise<void> => {
+  const applyPoolSelection = async (region: WorkBuddyRegion, signal?: AbortSignal, modelId?: string): Promise<void> => {
     const store = stacks[region].store
     if (!poolPreferencesOf(current(), region).enabled) {
       store.setRotatedAccount(undefined)
@@ -5143,6 +5176,7 @@ export function apply(ctx: Context, config: Config): void {
       prefs.orderAccountIds,
       incumbent,
       prefs.creditFloor,
+      modelId,
     ).find(row => row.excludedBy === undefined)
     // Nobody usable is NOT "no account": clearing the override hands the REQUEST
     // to the saved selection, and the failure is then reported honestly instead of
@@ -5165,13 +5199,13 @@ export function apply(ctx: Context, config: Config): void {
    * and "the pool moved to an available account" is unverifiable if the display
    * keeps naming an account the table calls excluded.
    */
-  const servingAccountIsExcluded = async (region: WorkBuddyRegion): Promise<boolean> => {
+  const servingAccountIsExcluded = async (region: WorkBuddyRegion, modelId?: string): Promise<boolean> => {
     if (!poolPreferencesOf(current(), region).enabled) return false
     const credential = await stacks[region].store.current().catch(() => undefined)
     if (credential === undefined) return false
     const servingId = workbuddyAccountId(credential)
     const prefs = poolPreferencesOf(current(), region)
-    const row = rankPool(await localPoolMembers(region), Date.now(), prefs.orderAccountIds, undefined, prefs.creditFloor)
+    const row = rankPool(await localPoolMembers(region), Date.now(), prefs.orderAccountIds, undefined, prefs.creditFloor, modelId)
       .find(candidate => candidate.account.id === servingId)
     // Not a member at all (unchecked, or the pool is empty) means the pool has no
     // opinion, so it must not assert one.
@@ -5190,10 +5224,12 @@ export function apply(ctx: Context, config: Config): void {
    * fetched per account and a failure degrades to "unknown" for that row only
    * — one unreadable balance must not blank the whole pool.
    */
-  async function poolMembersOf(region: WorkBuddyRegion): Promise<WorkBuddyPoolMember[]> {
+  async function poolMembersOf(region: WorkBuddyRegion, modelId?: string): Promise<WorkBuddyPoolMember[]> {
     const store = stacks[region].store
     const accounts = await poolMemberAccounts(region)
-    const recordedProbes = await readPoolProbes(region)
+    const recordedProbes = modelId === undefined
+      ? await readPoolProbes(region)
+      : await readPoolProbesForModel(region, modelId)
     const creditReadings: { accountId: string, startedAtMs: number, total: number, credits: WorkBuddyPoolCredits }[] = []
     const rows = await Promise.all(accounts.map(async account => {
       const credential = await store.credentialForUse(account.id).catch(() => undefined)

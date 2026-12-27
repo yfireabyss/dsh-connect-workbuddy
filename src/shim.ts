@@ -98,6 +98,19 @@ export interface WorkBuddyShim {
  */
 export type WorkBuddyFailoverAccount = (
   triedAccountIds: readonly string[],
+  /**
+   * The model this request is about.
+   *
+   * Carried so the pool can pick a candidate that can serve THAT model. The
+   * upstream's volume limit (6004) is an ACCOUNT × MODEL condition — measured
+   * on 2026-12-27, one credential answered `429 / 6004` on `hy4flash-free`
+   * and `200` on `glm-5.3-flash` at the same second — so an account excluded
+   * for one model is a fine candidate for another. Without the model here the
+   * pool can only exclude the whole account, which is what emptied the pool
+   * and produced 「池中已无可用账号」 while every member was answering 200 on
+   * the model the user could have switched to.
+   */
+  modelId?: string,
 ) => Promise<WorkBuddyCredential | undefined>
 
 /**
@@ -113,7 +126,15 @@ export type WorkBuddyFailoverAccount = (
  * or undefined when the host has nothing to add — in which case the reply says
  * only that no other account was available.
  */
-export type WorkBuddyFailoverShortfall = () => Promise<string | undefined>
+/**
+ * Why the pool had no candidate, asked only after failover came up empty.
+ *
+ * The model id is carried so the explanation can name the model it is about:
+ * the upstream's volume limit is per account AND per model, so a bare
+ * 「池中已无可用账号」 reads as an account problem and sends the user hunting
+ * for one that is not there.
+ */
+export type WorkBuddyFailoverShortfall = (modelId?: string) => Promise<string | undefined>
 
 /** Constructor dependencies. */
 export interface WorkBuddyShimOptions {
@@ -214,7 +235,15 @@ export interface WorkBuddyShimOptions {
    * The optional signal releases a request waiting for pool recovery on client
    * disconnect. Absent means the store's own selection always serves.
    */
-  prepareAccount?: (signal?: AbortSignal) => Promise<void>
+  /**
+   * Point the store at the account that should serve THIS request.
+   *
+   * The model id is passed because the pool's ranking is model-scoped: the
+   * upstream's volume limit (6004) applies per account AND per model, so
+   * "which account can serve" has no answer without knowing which model the
+   * request is about.
+   */
+  prepareAccount?: (signal?: AbortSignal, modelId?: string) => Promise<void>
   /**
    * Called for every attempt that failed upstream, before the next one is tried.
    *
@@ -1936,11 +1965,37 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
     // nothing.
     res.on('close', () => controller.abort())
 
+    // The body is read BEFORE the account is chosen, because the choice now
+    // depends on WHICH MODEL the request is about.
+    //
+    // The upstream's volume limit (6004) is an ACCOUNT × MODEL condition, not
+    // an account condition: measured on 2026-12-27 across 11 credentials × 3
+    // models, one credential answered `429 / 6004` on `hy4flash-free` (reset
+    // 20:10:55) AND `429 / 6004` on `deepseek-v4.1-flash` (reset 22:18:06)
+    // while answering `200` on `glm-5.3-flash` — two different reset instants
+    // on one account, which is the upstream counting per model. Its own body
+    // says so: 「您也可以切换其他模型继续使用」.
+    //
+    // So the pool must be able to say "this account is out for THAT model, and
+    // fine for the one you are asking about now". Reading the body first is
+    // what makes that possible; the selection used to run before the body was
+    // even read, so it had no model to reason about and could only exclude the
+    // whole account.
+    const raw = (await readBody(req)).toString('utf8')
+    const prepared = rewriteSessionTitleModel(prepareChatBody(raw, {
+      keepPromptLast: keepPromptLastEnabled,
+      extraInjectedPrefixes,
+    }), sessionTitleOptions)
+    // The model this request is about, read from the body that goes upstream
+    // (issue #61). Read ONCE, so every attempt — the first and each failover
+    // retry — is remembered against the same model.
+    const requestModelId = modelIdOfBody(prepared)
+
     // Let the plugin point the store at whoever the pool's ranking picks for
     // this request BEFORE resolving. Failure is not fatal: the request then goes
     // to whatever the store already had, which is the user's own account — the
     // same behaviour as a plugin with no pool at all.
-    await prepareAccount?.(controller.signal).catch(error => {
+    await prepareAccount?.(controller.signal, requestModelId).catch(error => {
       logger?.warn('dsh-connect-workbuddy: pool account selection failed', error)
     })
     if (controller.signal.aborted) return
@@ -1958,15 +2013,6 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
     // ladder, and account failover) so the same logical request keeps one
     // conversation id no matter which rung answers it.
     const sessionConversationId = readSessionConversationId(req)
-    const raw = (await readBody(req)).toString('utf8')
-    const prepared = rewriteSessionTitleModel(prepareChatBody(raw, {
-      keepPromptLast: keepPromptLastEnabled,
-      extraInjectedPrefixes,
-    }), sessionTitleOptions)
-    // The model this request is about, read from the body that goes upstream
-    // (issue #61). Read ONCE, so every attempt — the first and each failover
-    // retry — is remembered against the same model.
-    const requestModelId = modelIdOfBody(prepared)
     // Issue #330: tell the plugin which model the user is actually on, so the
     // availability probe tests THAT one instead of a separate saved preference.
     // Undefined means the body carried no usable id; the probe then falls back
@@ -2266,7 +2312,7 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
       if (controller.signal.aborted) break
       recordAttempt(credential, result)
       triedAccountIds.push(workbuddyAccountId(credential))
-      const next = await failoverAccount(triedAccountIds).catch(() => undefined)
+      const next = await failoverAccount(triedAccountIds, requestModelId).catch(() => undefined)
       if (next === undefined) break
       // The policy is expected to skip what was already tried, and the shim does
       // not rely on it: a candidate that repeats one of them would re-send the
@@ -2362,7 +2408,7 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
       // a worse one.
       const poolSearched =
         failoverShortfall !== undefined && failoverAccount !== undefined && isFailoverWorthy(result.kind)
-      const shortfall = poolSearched ? await failoverShortfall().catch(() => undefined) : undefined
+      const shortfall = poolSearched ? await failoverShortfall(requestModelId).catch(() => undefined) : undefined
       const why = shortfall === undefined ? '' : `：${shortfall}`
       // Emit what the reply is about to say BEFORE the branches, so the model
       // card can show "this model was refused on `off`" even when the caller
@@ -2769,7 +2815,7 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
         recordAttempt(retryCredential, attempt)
         if (!isFailoverWorthy(attempt.kind) || failoverAccount === undefined) break
         if (controller.signal.aborted) break
-        const next = await failoverAccount(retryTried).catch(() => undefined)
+        const next = await failoverAccount(retryTried, requestModelId).catch(() => undefined)
         if (next === undefined) break
         if (retryTried.includes(workbuddyAccountId(next))) break
         retryTried.push(workbuddyAccountId(next))

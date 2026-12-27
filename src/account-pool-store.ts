@@ -25,6 +25,7 @@ import { join } from 'node:path'
 // Host-first with a local fallback; see `src/host-peers.ts` and issue #47.
 import { resolveDshHome, withFileLock, writeFileAtomic } from './host-peers.ts'
 import { parseUpstreamResetAt } from './probe.ts'
+import { isAccountScopedExclusion, isModelScopedOutcome } from './account-pool.ts'
 import type { WorkBuddyPoolCredits, WorkBuddyPoolProbe, WorkBuddyPoolProbeSource } from './account-pool.ts'
 import type { WorkBuddyRegion } from './upstream.ts'
 
@@ -34,11 +35,50 @@ const STORE_FORMAT_VERSION = 1
 /** Filename prefix for one region's measured pool facts. */
 const POOL_STORE_PREFIX = '.workbuddy-pool'
 
-/** The document actually written to disk. */
+/**
+ * The document actually written to disk.
+ *
+ * `probes` holds ONE measurement per account — the ACCOUNT-SCOPED one. A
+ * MODEL-SCOPED measurement (the upstream's 6004 volume limit, 14003 busy
+ * model) lives in `modelProbes`, keyed by account AND by model.
+ *
+ * WHY THE SPLIT. The upstream's volume limit is an ACCOUNT × MODEL
+ * condition, not an account condition. Measured on 2026-12-27 across 11
+ * credentials × 3 models with byte-identical requests differing only in
+ * `model`:
+ *
+ *   account 0864d428: hy4flash-free → 429/6004 (resets 20:10:55)
+ *                     deepseek-v4.1-flash → 429/6004 (resets 22:18:06)
+ *                     glm-5.3-flash → 200
+ *   account bf4ee2ec: hy4flash-free → 429/6004
+ *                     deepseek-v4.1-flash → 200
+ *                     glm-5.3-flash → 200
+ *   the other 9:      200 on all three models
+ *
+ * TWO DIFFERENT RESET INSTANTS on one account is the upstream counting per
+ * model, and its own body says so: 「您也可以切换其他模型继续使用」.
+ *
+ * With ONE slot per account, a limit measured on `hy4flash-free` displaced
+ * whatever was known about `glm-5.3-flash`, and the pool then excluded the
+ * account from EVERY model — which is how all 11 members ended up excluded at
+ * once and the request failed with 「池中已无可用账号」 while every one of
+ * them was answering 200 on the model the user could have switched to.
+ *
+ * The split keeps both facts: the account-scope slot says "this credential
+ * is dead / out of credit", and the per-model slot says "this account cannot
+ * serve THIS model right now, and may serve the others".
+ */
 interface PoolDocument {
   version: typeof STORE_FORMAT_VERSION
-  /** Account id → its most recent measurement of the region's target model. */
+  /** Account id → its most recent ACCOUNT-SCOPED measurement. */
   probes: Record<string, WorkBuddyPoolProbe>
+  /**
+   * Account id → model id → that model's measurement for this account.
+   *
+   * Only MODEL-SCOPED outcomes live here (`rate-limited`, `model-busy`), and
+   * only when the measurement names the model it was taken on.
+   */
+  modelProbes?: Record<string, Record<string, WorkBuddyPoolProbe>>
   /** Account id → last shared balance reading (#411). */
   credits?: Record<string, StoredPoolCredits>
   /** Last shared serving-account decision (#411). */
@@ -224,12 +264,62 @@ async function readPoolDocument(region: WorkBuddyRegion): Promise<PoolDocument |
       if (accountId !== '' && isStoredCredits(reading)) credits[accountId] = reading
     }
   }
+  const modelProbes = readModelProbes(document.modelProbes)
+  // LEGACY FILES CARRY MODEL-SCOPED OUTCOMES IN THE ACCOUNT SLOT. A file
+  // written before the split has one measurement per account, and a 6004
+  // measurement — a MODEL-scoped fact — was written there too. It is COPIED
+  // into its model bucket HERE, at read time, so the old file says what it
+  // actually means: "this account is out for THAT model, and may serve the
+  // others".
+  //
+  // The account-slot copy is KEPT, not moved: that slot is the account's
+  // latest measurement (what the card shows), and a reader that asks about a
+  // model with no bucket entry still needs it. What keeps it from excluding
+  // the account everywhere is the model check inside `exclusionOf`, which
+  // ignores a model-scoped measurement that names ANOTHER model.
+  //
+  // Without this copy a pool whose members were all limited on one model
+  // would exclude every one of them on every model — the exact failure this
+  // split exists to fix.
+  const probes = { ...document.probes }
+  for (const [accountId, probe] of Object.entries(probes)) {
+    if (!isProbe(probe)) continue
+    if (!isModelScopedOutcome(probe.outcome)) continue
+    if (probe.modelId === undefined || probe.modelId === '') continue
+    const bucket = modelProbes[accountId] ?? {}
+    if (bucket[probe.modelId] === undefined) bucket[probe.modelId] = probe
+    modelProbes[accountId] = bucket
+  }
   return {
     version: STORE_FORMAT_VERSION,
-    probes: document.probes,
+    probes,
+    ...Object.keys(modelProbes).length === 0 ? {} : { modelProbes },
     ...Object.keys(credits).length === 0 ? {} : { credits },
     ...isStoredRotation(document.rotation) ? { rotation: document.rotation } : {},
   }
+}
+
+/**
+ * Read the per-model buckets, keeping only entries that look like probes.
+ *
+ * A malformed bucket is DROPPED rather than rejecting the whole document:
+ * one bad entry must not cost the user every measurement they have.
+ */
+function readModelProbes(
+  raw: unknown,
+): Record<string, Record<string, WorkBuddyPoolProbe>> {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return {}
+  const out: Record<string, Record<string, WorkBuddyPoolProbe>> = {}
+  for (const [accountId, bucket] of Object.entries(raw as Record<string, unknown>)) {
+    if (accountId === '' || typeof bucket !== 'object' || bucket === null || Array.isArray(bucket)) continue
+    const kept: Record<string, WorkBuddyPoolProbe> = {}
+    for (const [modelId, probe] of Object.entries(bucket as Record<string, unknown>)) {
+      if (modelId === '' || !isProbe(probe)) continue
+      kept[modelId] = probe
+    }
+    if (Object.keys(kept).length > 0) out[accountId] = kept
+  }
+  return out
 }
 
 /** Read one region's measured facts, including shared balance/rotation state. */
@@ -260,6 +350,77 @@ export async function readPoolProbes(
     }
   }
   return probes
+}
+
+/**
+ * The measurements that apply to ONE model, per account.
+ *
+ * This is the view the ROUTING uses: the account's own verdict (a dead
+ * credential, an exhausted balance) applies to every model, while a rate
+ * limit applies only to the model it was measured on.
+ *
+ * The merge rule, in one line: an ACCOUNT-scoped exclusion wins, because it
+ * is true for every model; otherwise the model-scoped measurement for THIS
+ * model wins; otherwise the account's own record is what is known.
+ *
+ * A model-scoped measurement whose `modelId` names ANOTHER model is not part
+ * of this view at all — that is the whole point of the split, and it is what
+ * lets an account limited on `hy4flash-free` serve `glm-5.3-flash`.
+ */
+export async function readPoolProbesForModel(
+  region: WorkBuddyRegion,
+  modelId: string,
+): Promise<Record<string, WorkBuddyPoolProbe>> {
+  const document = await readPoolDocument(region)
+  if (document === undefined) return {}
+  const out: Record<string, WorkBuddyPoolProbe> = {}
+  for (const [accountId, probe] of Object.entries(document.probes)) {
+    if (accountId === '' || !isProbe(probe)) continue
+    // A model-scoped measurement that names ANOTHER model says nothing about
+    // this one, and this view is "what is known about THIS model". The
+    // account's own slot keeps that measurement (it is the account's latest
+    // measurement, which the card shows), but it is not part of this model's
+    // picture.
+    //
+    // The bucket below may still supply a measurement FOR THIS model, and the
+    // two loops are ordered so that it wins over nothing — an account limited
+    // on `hy4flash-free` and free on `glm-5.3-flash` is simply absent from
+    // the `glm-5.3-flash` view, which is the honest answer.
+    if (isModelScopedOutcome(probe.outcome)
+      && probe.modelId !== undefined && probe.modelId !== '' && probe.modelId !== modelId) {
+      continue
+    }
+    const retryAtMs = retryAtMsOf(probe)
+    out[accountId] = {
+      outcome: probe.outcome,
+      atMs: probe.atMs,
+      ...knownProbeSource(probe.source) === undefined ? {} : { source: knownProbeSource(probe.source)! },
+      ...retryAtMs === undefined ? {} : { retryAtMs },
+      ...probe.message === undefined ? {} : { message: probe.message },
+      ...probe.accountName === undefined ? {} : { accountName: probe.accountName },
+      ...probe.modelId === undefined ? {} : { modelId: probe.modelId },
+    }
+  }
+  for (const [accountId, bucket] of Object.entries(document.modelProbes ?? {})) {
+    const probe = bucket[modelId]
+    if (probe === undefined) continue
+    const existing = out[accountId]
+    // An ACCOUNT-scoped exclusion wins: a dead credential or an exhausted
+    // balance is true for every model, and a model-scoped measurement must
+    // not soften it.
+    if (existing !== undefined && isAccountScopedExclusion(existing.outcome)) continue
+    const retryAtMs = retryAtMsOf(probe)
+    out[accountId] = {
+      outcome: probe.outcome,
+      atMs: probe.atMs,
+      ...knownProbeSource(probe.source) === undefined ? {} : { source: knownProbeSource(probe.source)! },
+      ...retryAtMs === undefined ? {} : { retryAtMs },
+      ...probe.message === undefined ? {} : { message: probe.message },
+      ...probe.accountName === undefined ? {} : { accountName: probe.accountName },
+      ...probe.modelId === undefined ? {} : { modelId: probe.modelId },
+    }
+  }
+  return out
 }
 
 /** Read the shared balance snapshot written by any process (#411). */
@@ -369,6 +530,31 @@ export function mergePoolProbe(
 }
 
 /**
+ * Merge ONE measurement into the ACCOUNT slot — the account's latest
+ * measurement, with the account-level truth preserved.
+ *
+ * The plain {@link mergePoolProbe} would let a model-scoped measurement
+ * overwrite an account-scoped verdict: a rate limit on `hy4flash-free` would
+ * then read as "this account is merely limited" and hide a dead credential.
+ * So an account-scoped verdict is KEPT, and a model-scoped measurement only
+ * lands in the slot when the slot holds no such verdict.
+ *
+ * The measurement still lands in its MODEL BUCKET (see
+ * {@link writePoolProbes}), so nothing is lost — the two slots answer
+ * different questions.
+ */
+export function mergeAccountSlot(
+  existing: WorkBuddyPoolProbe | undefined,
+  update: WorkBuddyPoolProbe,
+): WorkBuddyPoolProbe {
+  if (existing === undefined) return update
+  if (isAccountScopedExclusion(existing.outcome) && !isAccountScopedExclusion(update.outcome)) {
+    return existing
+  }
+  return mergePoolProbe(existing, update)
+}
+
+/**
  * Merge measurements into one region's store and write it atomically.
  *
  * A MERGE rather than a replace, because batches measure one account at a time
@@ -391,13 +577,42 @@ export async function writePoolProbes(
       const stored = await readPoolDocument(region)
       const existing = await readPoolProbes(region)
       const merged: Record<string, WorkBuddyPoolProbe> = { ...existing }
+      // The per-model buckets, merged independently of the account slot.
+      const modelProbes: Record<string, Record<string, WorkBuddyPoolProbe>> = {}
+      for (const [accountId, bucket] of Object.entries(stored?.modelProbes ?? {})) {
+        modelProbes[accountId] = { ...bucket }
+      }
       for (const [accountId, update] of Object.entries(updates)) {
-        merged[accountId] = mergePoolProbe(existing[accountId], update)
+        // WHERE A MEASUREMENT BELONGS. A MODEL-SCOPED outcome with a known
+        // model goes into that model's bucket; everything else — and every
+        // measurement whose model is unknown — stays in the account slot.
+        //
+        // The split matters because the two facts must not overwrite each
+        // other: a 6004 on `hy4flash-free` says nothing about
+        // `glm-5.3-flash`, and in ONE slot the newer measurement always
+        // erased the older one.
+        // THE MODEL BUCKET, for every measurement that names a model. A
+        // bucket entry is the per-model FACT: it survives a later measurement
+        // on another model, which is what lets the pool know that account A
+        // is out for `hy4flash-free` while still being fine for
+        // `glm-5.3-flash`.
+        if (update.modelId !== undefined && update.modelId !== '') {
+          const bucket = modelProbes[accountId] ?? {}
+          bucket[update.modelId] = mergePoolProbe(bucket[update.modelId], update)
+          modelProbes[accountId] = bucket
+        }
+        // THE ACCOUNT SLOT, for the account-level truth. A model-scoped
+        // measurement lands here too — it is the account's LATEST
+        // measurement, which is what the card shows — but it never OVERRIDES
+        // an account-scoped verdict, because that verdict is true for every
+        // model and this one is true for one.
+        merged[accountId] = mergeAccountSlot(existing[accountId], update)
       }
       const document: PoolDocument = {
         ...stored,
         version: STORE_FORMAT_VERSION,
         probes: merged,
+        ...Object.keys(modelProbes).length === 0 ? {} : { modelProbes },
       }
       await writeFileAtomic(path, `${JSON.stringify(document, null, 2)}\n`, {
         mode: 0o600,

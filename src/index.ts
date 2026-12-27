@@ -3158,7 +3158,7 @@ export function apply(ctx: Context, config: Config): void {
       // ISSUE #351: 媒体工具取凭据前和聊天请求一样按池排序选号。这样只发
       // 生图/生视频、从不发聊天的 profile 也会得到池选中的账号，而不是
       // 一直退回桌面 App 当前登录的那个（可能是 0 积分账号）。
-      await applyPoolSelection(region).catch(() => undefined)
+      await applyPoolSelection(region, undefined, regionTargetModel(region)).catch(() => undefined)
       try { return await stacks[region].store.resolve() } catch { continue }
     }
     return undefined
@@ -4286,7 +4286,7 @@ export function apply(ctx: Context, config: Config): void {
         // It also means the card is correct immediately on a settings change,
         // rather than only after the next chat request happens to re-point the
         // store.
-        await applyPoolSelection(region).catch(() => undefined)
+        await applyPoolSelection(region, undefined, regionTargetModel(region)).catch(() => undefined)
         const credential = await stacks[region].store.current().catch(() => undefined)
         if (credential === undefined) return undefined
         // With a member measured unusable and nobody else to take over, the
@@ -4404,7 +4404,7 @@ export function apply(ctx: Context, config: Config): void {
           .map(row => row.accountId))
         if (rows.some(row => row.status !== 'failed')) {
           await poolMembersOf(region)
-          await applyPoolSelection(region)
+          await applyPoolSelection(region, undefined, regionTargetModel(region))
         }
         return rows
       },
@@ -5528,7 +5528,7 @@ export function apply(ctx: Context, config: Config): void {
       // Refresh balance evidence and selection immediately after check-in.
       if (rows.some(row => row.status !== 'failed')) {
         await poolMembersOf(region)
-        await applyPoolSelection(region)
+        await applyPoolSelection(region, undefined, regionTargetModel(region))
       }
       // `scopeSize` is the count this attempt was measured against: pending
       // targets PLUS whatever the day already settled, which is the honest

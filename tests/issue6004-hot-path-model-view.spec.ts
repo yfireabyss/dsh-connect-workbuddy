@@ -52,4 +52,10 @@ describe('选号热路径按模型读取探针（6004 续修）', () => {
     const body = functionBody('refreshDepletedPoolCredits')
     expect(body).toContain('localPoolMembers(region, modelId)')
   })
+
+  it('所有 applyPoolSelection 调用都带上模型（不允许裸调）', () => {
+    // 媒体取凭据、卡片当前账号、签到后的重选同样要按目标模型选号；
+    // 裸调会让账号槽视图把限流账号再选回来。
+    expect(index).not.toMatch(/applyPoolSelection\(region\)/)
+  })
 })

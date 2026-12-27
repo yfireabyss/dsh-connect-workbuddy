@@ -196,4 +196,70 @@ describe('the probe store buckets model-scoped outcomes by model', () => {
     const accountProbes = await readPoolProbes('cn')
     expect(accountProbes['acctA']?.outcome).toBe('out-of-credit')
   })
+
+  it('lets a fresh model bucket win over an EXPIRED transient account-level failure (the loop bug)', async () => {
+    // 账号槽里留有一条早已过期的账号级失败（transport unavailable，1 分钟前
+    // 就已到期），而模型桶里是刚刚测到的 6004。旧的合并规则只按 outcome
+    // 名字判断「账号级结论优先」，于是过期的 unavailable 永远压住新的
+    // rate-limited —— 选号时该账号又被选中、又撞 6004，用户就看到同一个
+    // 账号反复被限流。账号级结论只有在【此刻仍然排除】时才算数。
+    const now = Date.now()
+    await writeFile(workbuddyPoolStorePath('cn'), JSON.stringify({
+      version: 1,
+      probes: {
+        acctA: {
+          outcome: 'unavailable',
+          atMs: now - 10 * 60_000,
+          source: 'live-request',
+          retryAtMs: now - 9 * 60_000,
+          modelId: 'deepseek-v4.1-flash',
+          message: 'transport error: fetch failed',
+        },
+      },
+      modelProbes: {
+        acctA: {
+          'deepseek-v4.1-flash': {
+            outcome: 'rate-limited',
+            atMs: now - 1_000,
+            source: 'live-request',
+            modelId: 'deepseek-v4.1-flash',
+            retryAtMs: now + 6 * 3_600_000,
+            message: CN_6004_BODY,
+          },
+        },
+      },
+    }))
+    const probe = (await readPoolProbesForModel('cn', 'deepseek-v4.1-flash'))['acctA']
+    expect(probe?.outcome).toBe('rate-limited')
+    expect(probe?.retryAtMs).toBe(now + 6 * 3_600_000)
+  })
+
+  it('still lets an ACTIVE account-level exclusion win over a model bucket', async () => {
+    const now = Date.now()
+    await writeFile(workbuddyPoolStorePath('cn'), JSON.stringify({
+      version: 1,
+      probes: {
+        acctA: {
+          outcome: 'unavailable',
+          atMs: now,
+          source: 'live-request',
+          retryAtMs: now + 60_000,
+          modelId: 'deepseek-v4.1-flash',
+        },
+      },
+      modelProbes: {
+        acctA: {
+          'deepseek-v4.1-flash': {
+            outcome: 'rate-limited',
+            atMs: now,
+            source: 'live-request',
+            modelId: 'deepseek-v4.1-flash',
+            retryAtMs: now + 3_600_000,
+            message: CN_6004_BODY,
+          },
+        },
+      },
+    }))
+    expect((await readPoolProbesForModel('cn', 'deepseek-v4.1-flash'))['acctA']?.outcome).toBe('unavailable')
+  })
 })

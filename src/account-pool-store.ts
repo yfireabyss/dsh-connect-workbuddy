@@ -25,7 +25,7 @@ import { join } from 'node:path'
 // Host-first with a local fallback; see `src/host-peers.ts` and issue #47.
 import { resolveDshHome, withFileLock, writeFileAtomic } from './host-peers.ts'
 import { parseUpstreamResetAt } from './probe.ts'
-import { isAccountScopedExclusion, isModelScopedOutcome } from './account-pool.ts'
+import { exclusionOf, isAccountScopedExclusion, isModelScopedOutcome } from './account-pool.ts'
 import type { WorkBuddyPoolCredits, WorkBuddyPoolProbe, WorkBuddyPoolProbeSource } from './account-pool.ts'
 import type { WorkBuddyRegion } from './upstream.ts'
 
@@ -408,7 +408,17 @@ export async function readPoolProbesForModel(
     // An ACCOUNT-scoped exclusion wins: a dead credential or an exhausted
     // balance is true for every model, and a model-scoped measurement must
     // not soften it.
-    if (existing !== undefined && isAccountScopedExclusion(existing.outcome)) continue
+    //
+    // BUT ONLY WHILE IT STILL EXCLUDES. A transient account-level outcome
+    // (`unavailable` / `failed`) stops excluding once its short retry window
+    // passes (`retryDue`). Reading it as an eternal veto let an EXPIRED old
+    // `unavailable` hide a FRESH per-model `rate-limited` and put the limited
+    // account straight back on the hot path — the same account, limited again
+    // and again. The account-scoped outcome must therefore still be an active
+    // exclusion at the moment this view is built, or the model bucket wins.
+    if (existing !== undefined
+      && isAccountScopedExclusion(existing.outcome)
+      && exclusionOf(existing, Date.now(), modelId) !== undefined) continue
     const retryAtMs = retryAtMsOf(probe)
     out[accountId] = {
       outcome: probe.outcome,

@@ -4690,7 +4690,7 @@ export function apply(ctx: Context, config: Config): void {
     // `tried` and skipped below. Passing it would protect an account this
     // request has just abandoned.
     const prefs = poolPreferencesOf(current(), region)
-    for (const row of rankPool(await localPoolMembers(region), Date.now(), prefs.orderAccountIds, undefined, prefs.creditFloor, modelId)) {
+    for (const row of rankPool(await localPoolMembers(region, modelId), Date.now(), prefs.orderAccountIds, undefined, prefs.creditFloor, modelId)) {
       // `excludedBy` carries the reason a measurement rules an account out.
       // Skipping on it is what makes "try until none is usable" mean usable
       // rather than merely "not yet tried": re-hitting an account the upstream
@@ -4722,7 +4722,7 @@ export function apply(ctx: Context, config: Config): void {
    */
   const explainPoolShortfall = async (region: WorkBuddyRegion, modelId?: string): Promise<string | undefined> => {
     if (!poolPreferencesOf(current(), region).enabled) return undefined
-    const members = await localPoolMembers(region)
+    const members = await localPoolMembers(region, modelId)
     if (members.length === 0) return undefined
     const nowMs = Date.now()
     const creditFloor = poolPreferencesOf(current(), region).creditFloor
@@ -4882,7 +4882,7 @@ export function apply(ctx: Context, config: Config): void {
   const depletedRefreshInFlight: Partial<Record<WorkBuddyRegion, Promise<void>>> = {}
   async function refreshDepletedPoolCredits(region: WorkBuddyRegion, signal?: AbortSignal, modelId?: string): Promise<void> {
     if (!poolPreferencesOf(current(), region).enabled || signal?.aborted) return
-    const members = await localPoolMembers(region)
+    const members = await localPoolMembers(region, modelId)
     if (signal?.aborted) return
     let task = depletedRefreshInFlight[region]
     if (task === undefined && Date.now() >= (depletedRefreshAt[region] ?? 0)) {
@@ -5170,8 +5170,11 @@ export function apply(ctx: Context, config: Config): void {
       }
     }
     const prefs = poolPreferencesOf(current(), region)
+    // 选号的成员必须来自当前模型视图（readPoolProbesForModel），否则
+    // 账号槽里另一条测量会把模型桶里的限流记录盖掉，rankPool 会把刚被
+    // 限流的账号又选回来 —— 用户看到的就是「同一个账号反复被限流」。
     const winner = rankPool(
-      await localPoolMembers(region),
+      await localPoolMembers(region, modelId),
       Date.now(),
       prefs.orderAccountIds,
       incumbent,
@@ -5205,7 +5208,7 @@ export function apply(ctx: Context, config: Config): void {
     if (credential === undefined) return false
     const servingId = workbuddyAccountId(credential)
     const prefs = poolPreferencesOf(current(), region)
-    const row = rankPool(await localPoolMembers(region), Date.now(), prefs.orderAccountIds, undefined, prefs.creditFloor, modelId)
+    const row = rankPool(await localPoolMembers(region, modelId), Date.now(), prefs.orderAccountIds, undefined, prefs.creditFloor, modelId)
       .find(candidate => candidate.account.id === servingId)
     // Not a member at all (unchecked, or the pool is empty) means the pool has no
     // opinion, so it must not assert one.
